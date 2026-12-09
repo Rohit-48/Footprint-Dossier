@@ -4,8 +4,5 @@ services:
     env_file: .env
     ports:
       - "127.0.0.1:4790:4790" # put a TLS reverse proxy (Caddy, nginx, a load balancer) in front
-    volumes:
-      - footprint-data:/data
     restart: unless-stopped
-volumes:
-  footprint-data:
+    # Data lives in Neon; the container keeps no state.

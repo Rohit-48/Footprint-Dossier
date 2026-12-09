@@ -11,19 +11,24 @@
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.mjs",
     "lint": "oxlint",
     "check": "npm run lint && npm test && npm run build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "migrate": "node --env-file-if-exists=.env server/migrate.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.1",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@neon/auth": "^0.8.2",
     "@remixicon/react": "^4.9.0",
+    "jose": "^6.3.1",
     "motion": "^12.43.0",
+    "postgres": "^4.3.0",
     "react": "^19.3.1",
     "react-aria-components": "^1.23.0",
     "react-dom": "^19.3.1",
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.0",

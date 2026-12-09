@@ -1,28 +1,26 @@
-// Stripe subscriptions over the REST API (no SDK). Disabled until STRIPE_SECRET_KEY is set.
+// Polar (polar.sh) subscriptions over the REST API, no SDK. Disabled until POLAR_ACCESS_TOKEN is set.
+//
+// Flow: Account → "Choose plan" → Polar checkout (our user id is the Polar external customer id)
+// → Polar sends `customer.state_changed` webhooks → we set the user's plan from the customer's
+// active subscriptions. Changing or cancelling happens in Polar's customer portal.
 import crypto from "node:crypto";
 import { config } from "./config.mjs";
-import { audit, now } from "./db.mjs";
+import { audit } from "./db.mjs";
 import { fail } from "./http.mjs";
 
-export const billingEnabled = () => Boolean(config.stripe.secret);
+export const billingEnabled = () => Boolean(config.polar.token);
+const base = () => (config.polar.sandbox ? "https://sandbox-api.polar.sh" : "https://api.polar.sh");
 
-async function stripe(path, params) {
-  const body = new URLSearchParams();
-  const add = (prefix, v) => {
-    if (v === undefined || v === null) return;
-    if (typeof v === "object") for (const [k, x] of Object.entries(v)) add(`${prefix}[${k}]`, x);
-    else body.append(prefix, String(v));
-  };
-  for (const [k, v] of Object.entries(params)) add(k, v);
-  const res = await fetch(`https://api.stripe.com/v1/${path}`, {
+async function polar(path, body) {
+  const res = await fetch(`${base()}${path}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${config.stripe.secret}`, "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-    signal: AbortSignal.timeout(20000),
+    headers: { Authorization: `Bearer ${config.polar.token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    console.error("[stripe]", res.status, data?.error?.message);
+    console.error("[polar]", res.status, JSON.stringify(data?.detail ?? data)?.slice(0, 500));
     fail(502, "The payment provider returned an error. Try again shortly.");
   }
   return data;
@@ -30,75 +28,89 @@ async function stripe(path, params) {
 
 export async function checkoutUrl(user, plan) {
   if (!billingEnabled()) fail(501, "Billing isn't configured on this server yet.");
-  const price = config.stripe.prices[plan];
-  if (!price) fail(400, "Unknown plan");
-  const s = await stripe("checkout/sessions", {
-    mode: "subscription",
-    "line_items[0][price]": price,
-    "line_items[0][quantity]": 1,
-    client_reference_id: user.id,
-    ...(user.stripe_customer_id ? { customer: user.stripe_customer_id } : { customer_email: user.email }),
-    "metadata[plan]": plan,
-    "subscription_data[metadata][user_id]": user.id,
-    "subscription_data[metadata][plan]": plan,
+  const product = config.polar.products[plan];
+  if (!product) fail(400, "That plan isn't available.");
+  if (user.plan !== "free" && user.billing_customer_id) fail(409, "You already have a subscription. Change plans from Manage billing.");
+  const c = await polar("/v1/checkouts/", {
+    products: [product],
+    external_customer_id: user.id,
+    customer_email: user.email,
+    ...(user.name ? { customer_name: user.name } : {}),
     success_url: `${config.appUrl}/account?billing=success`,
-    cancel_url: `${config.appUrl}/account?billing=cancelled`,
-    allow_promotion_codes: "true",
+    return_url: `${config.appUrl}/account`,
+    metadata: { plan, user_id: user.id },
   });
-  return s.url;
+  return c.url;
 }
 
 export async function portalUrl(user) {
   if (!billingEnabled()) fail(501, "Billing isn't configured on this server yet.");
-  if (!user.stripe_customer_id) fail(400, "No subscription to manage yet.");
-  const s = await stripe("billing_portal/sessions", { customer: user.stripe_customer_id, return_url: `${config.appUrl}/account` });
-  return s.url;
+  if (!user.billing_customer_id) fail(400, "No subscription to manage yet.");
+  const s = await polar("/v1/customer-sessions/", { external_customer_id: user.id, return_url: `${config.appUrl}/account` });
+  return s.customer_portal_url;
 }
 
-/** Verify the Stripe-Signature header (t=…,v1=…) against the raw body. */
-export function verifySignature(raw, header, secret = config.stripe.webhookSecret, toleranceSec = 300) {
-  if (!secret || !header) return false;
-  const parts = Object.fromEntries(
-    String(header)
-      .split(",")
-      .map((p) => p.split("="))
-      .filter((p) => p.length === 2),
+/**
+ * Standard Webhooks signature check (what Polar uses).
+ * Signed content: `${webhook-id}.${webhook-timestamp}.${raw body}`, HMAC-SHA256, base64.
+ * Header `webhook-signature` holds one or more space-separated `v1,<base64>` entries.
+ * Secret: Standard Webhooks keys are `whsec_<base64>`; Polar endpoints created before
+ * September 2026 used the UTF-8 bytes of the whole secret string instead. Both are accepted.
+ */
+export function verifyWebhook(raw, headers, secret = config.polar.webhookSecret, toleranceSec = 300) {
+  const id = headers["webhook-id"];
+  const ts = headers["webhook-timestamp"];
+  const sig = headers["webhook-signature"];
+  if (!secret || !id || !ts || !sig) return false;
+  const t = Number(ts);
+  if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > toleranceSec) return false;
+
+  const keys = [Buffer.from(secret, "utf8")];
+  if (secret.startsWith("whsec_")) keys.unshift(Buffer.from(secret.slice(6), "base64"));
+  const content = Buffer.concat([Buffer.from(`${id}.${ts}.`), Buffer.isBuffer(raw) ? raw : Buffer.from(raw)]);
+  const given = String(sig)
+    .split(" ")
+    .map((s) => s.split(","))
+    .filter(([v, s]) => v === "v1" && s)
+    .map(([, s]) => Buffer.from(s));
+  return keys.some((key) => {
+    const expected = Buffer.from(crypto.createHmac("sha256", key).update(content).digest("base64"));
+    return given.some((g) => g.length === expected.length && crypto.timingSafeEqual(g, expected));
+  });
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RANK = { free: 0, pro: 1, team: 2 };
+
+/** Plan from a list of active subscriptions: the highest tier whose product we sell. */
+export function planFrom(subscriptions = []) {
+  let best = { plan: "free", status: null };
+  for (const s of subscriptions) {
+    const plan = Object.entries(config.polar.products).find(([, id]) => id && id === s.product_id)?.[0];
+    if (plan && RANK[plan] > RANK[best.plan]) best = { plan, status: s.status || "active" };
+  }
+  return best;
+}
+
+/**
+ * Handles one verified delivery. Idempotent on webhook-id. Out-of-order safe: a state older
+ * than the one already applied is ignored.
+ */
+export async function handleEvent(db, deliveryId, sentAt, event) {
+  const fresh = await db.run("insert into billing_events (id) values ($1) on conflict (id) do nothing", [deliveryId]);
+  if (!fresh) return "duplicate";
+  if (event.type !== "customer.state_changed") return "ignored";
+
+  const c = event.data || {};
+  const userId = c.external_id;
+  if (!userId || !UUID.test(userId)) return "no-external-id";
+  const { plan, status } = planFrom(c.active_subscriptions);
+  const changed = await db.run(
+    `update profiles set plan = $2, plan_status = $3, billing_customer_id = coalesce($4, billing_customer_id), billing_synced_at = $5
+      where id = $1 and (billing_synced_at is null or billing_synced_at <= $5)`,
+    [userId, plan, status, c.id || null, new Date(sentAt * 1000).toISOString()],
   );
-  const sigs = String(header)
-    .split(",")
-    .filter((p) => p.startsWith("v1="))
-    .map((p) => p.slice(3));
-  const t = Number(parts.t);
-  if (!t || Math.abs(Date.now() / 1000 - t) > toleranceSec) return false;
-  const expected = crypto.createHmac("sha256", secret).update(`${t}.${raw.toString("utf8")}`).digest("hex");
-  return sigs.some((s) => s.length === expected.length && crypto.timingSafeEqual(Buffer.from(s), Buffer.from(expected)));
-}
-
-const ACTIVE = new Set(["active", "trialing", "past_due"]);
-
-export function handleEvent(db, event) {
-  if (db.prepare("SELECT 1 FROM stripe_events WHERE id = ?").get(event.id)) return "duplicate";
-  db.prepare("INSERT INTO stripe_events (id, created_at) VALUES (?, ?)").run(event.id, now());
-  const o = event.data?.object || {};
-  if (event.type === "checkout.session.completed" && o.client_reference_id) {
-    const plan = o.metadata?.plan in config.plans ? o.metadata.plan : "pro";
-    db.prepare("UPDATE users SET plan = ?, plan_status = 'active', stripe_customer_id = ?, stripe_subscription_id = ? WHERE id = ?").run(
-      plan,
-      o.customer,
-      o.subscription,
-      o.client_reference_id,
-    );
-    audit(db, { userId: o.client_reference_id, action: "billing.subscribed", meta: { plan } });
-    return "subscribed";
-  }
-  if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
-    const user = db.prepare("SELECT id FROM users WHERE stripe_customer_id = ?").get(o.customer);
-    if (!user) return "unknown-customer";
-    const live = event.type === "customer.subscription.updated" && ACTIVE.has(o.status);
-    const plan = live ? (o.metadata?.plan in config.plans ? o.metadata.plan : "pro") : "free";
-    db.prepare("UPDATE users SET plan = ?, plan_status = ?, stripe_subscription_id = ? WHERE id = ?").run(plan, o.status, live ? o.id : null, user.id);
-    audit(db, { userId: user.id, action: "billing.updated", meta: { plan, status: o.status } });
-    return live ? "updated" : "downgraded";
-  }
-  return "ignored";
+  if (!changed) return "stale-or-unknown";
+  await audit(db, { userId, action: "billing.updated", meta: { plan, status } });
+  return plan === "free" ? "free" : "subscribed";
 }

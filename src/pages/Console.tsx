@@ -7,7 +7,7 @@ import { Counter } from "@/components/base/badges/counter";
 import { Avatar } from "@/components/base/avatar/avatar";
 import { Spinner } from "@/components/base/spinner/spinner";
 import { cx } from "@/utils/cx";
-import { api, errorText, type ScopeEntry } from "@/lib/api";
+import { api, errorText, streamEvents, type ScopeEntry } from "@/lib/api";
 import { Link, useLocation } from "@/lib/router";
 import { useSession } from "@/lib/session";
 import { Notice } from "@/lib/ui";
@@ -121,7 +121,7 @@ export function Console() {
   const [steps, setSteps] = useState<StepEvent[] | null>(null);
   const [running, setRunning] = useState<string | null>(null);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
-  const esRef = useRef<EventSource | null>(null);
+  const streamRef = useRef<AbortController | null>(null);
 
   const loadHistory = useCallback(async () => {
     const list = await api<SearchSummary[]>("/api/searches");
@@ -144,7 +144,7 @@ export function Console() {
     loadHistory()
       .then((list) => list[0] && open(list[0].id))
       .catch(() => {});
-    return () => esRef.current?.close();
+    return () => streamRef.current?.abort();
   }, [loadHistory, open]);
 
   // "/" focuses the search box, unless the user is already typing somewhere.
@@ -176,41 +176,46 @@ export function Console() {
     try {
       const { jobId } = await api<{ jobId: string }>("/api/searches", { method: "POST", body: { query: normalized, type: match?.kind === "github" ? "username" : match?.kind, note } });
       refresh();
-      const es = new EventSource(`/api/jobs/${jobId}/events`);
-      esRef.current = es;
-      es.onmessage = (m) => {
-        const ev = JSON.parse(m.data);
-        if (ev.type === "step") {
-          setSteps((prev) => {
-            const list = [...(prev ?? [])];
-            const i = list.findIndex((s) => s.label === ev.label);
-            if (i >= 0) list[i] = ev;
-            else list.push(ev);
-            return list;
-          });
-        } else if (ev.type === "done") {
-          es.close();
+      const ctrl = new AbortController();
+      streamRef.current = ctrl;
+      let finished = false;
+      streamEvents<{ type: string; id?: string; message?: string } & StepEvent>(
+        `/api/jobs/${jobId}/events`,
+        (ev) => {
+          if (ev.type === "step") {
+            setSteps((prev) => {
+              const list = [...(prev ?? [])];
+              const i = list.findIndex((s) => s.label === ev.label);
+              if (i >= 0) list[i] = ev;
+              else list.push(ev);
+              return list;
+            });
+          } else if (ev.type === "done") {
+            finished = true;
+            setSteps(null);
+            setRunning(null);
+            setNote("");
+            loadHistory().then(() => { if (ev.id) open(ev.id); });
+          } else if (ev.type === "error") {
+            finished = true;
+            setSteps(null);
+            setRunning(null);
+            setError({ message: ev.message || "The search failed." });
+            refresh();
+          }
+        },
+        ctrl.signal,
+      )
+        .catch((e) => {
+          if ((e as Error)?.name === "AbortError") return;
+          if (!finished) setError({ message: "Lost the live connection. The search keeps running; its report will appear under Reports when it's done." });
+        })
+        .finally(() => {
+          if (finished || ctrl.signal.aborted) return;
           setSteps(null);
           setRunning(null);
-          setNote("");
-          loadHistory().then(() => open(ev.id));
-        } else if (ev.type === "error") {
-          es.close();
-          setSteps(null);
-          setRunning(null);
-          setError({ message: ev.message });
-          refresh();
-        }
-      };
-      es.onerror = () => {
-        es.close();
-        setSteps((s) => {
-          if (s) setError({ message: "Lost the live connection. The search keeps running; its report will appear under Reports when it's done." });
-          return null;
+          setTimeout(() => loadHistory(), 15000);
         });
-        setRunning(null);
-        setTimeout(() => loadHistory(), 15000);
-      };
     } catch (e) {
       setSteps(null);
       setRunning(null);

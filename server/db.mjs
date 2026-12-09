@@ -1,125 +1,77 @@
-// SQLite storage (node:sqlite, no native dependencies). One file under DATA_DIR.
-import fs from "node:fs";
-import path from "node:path";
+// Postgres access. Production talks to Neon through `postgres` (porsager); tests use PGlite
+// (Postgres compiled to WASM) with the same SQL. Both sit behind one tiny interface:
+// all(sql, params), one(sql, params), run(sql, params), exec(script), tx(fn).
+//
+// The server connects as the database owner (DATABASE_URL), so it is trusted. Browsers never
+// get that connection string.
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { config } from "./config.mjs";
 
-const MIGRATIONS = [
-  `
-  CREATE TABLE users (
-    id TEXT PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    pass_hash TEXT NOT NULL,
-    name TEXT,
-    email_verified_at TEXT,
-    plan TEXT NOT NULL DEFAULT 'free',
-    stripe_customer_id TEXT,
-    stripe_subscription_id TEXT,
-    plan_status TEXT,
-    accepted_terms_at TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE sessions (
-    id_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    ip TEXT,
-    ua TEXT
-  );
-  CREATE INDEX sessions_user ON sessions(user_id);
-  CREATE TABLE tokens (
-    hash TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
-    data TEXT,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    expires_at TEXT NOT NULL,
-    used_at TEXT
-  );
-  CREATE TABLE identities (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL,
-    value TEXT NOT NULL COLLATE NOCASE,
-    challenge TEXT NOT NULL,
-    verified_at TEXT,
-    created_at TEXT NOT NULL,
-    UNIQUE(user_id, kind, value)
-  );
-  CREATE TABLE consents (
-    id TEXT PRIMARY KEY,
-    requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    subject_email TEXT NOT NULL COLLATE NOCASE,
-    subject_name TEXT,
-    reason TEXT NOT NULL,
-    status TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    scope TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    responded_at TEXT,
-    expires_at TEXT NOT NULL
-  );
-  CREATE INDEX consents_requester ON consents(requester_id);
-  CREATE TABLE subject_blocks (
-    email_hash TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE searches (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    query TEXT NOT NULL,
-    type TEXT NOT NULL,
-    basis TEXT NOT NULL,
-    consent_id TEXT REFERENCES consents(id) ON DELETE CASCADE,
-    note TEXT,
-    summary TEXT NOT NULL,
-    report TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX searches_user ON searches(user_id, created_at);
-  CREATE TABLE usage (
-    user_id TEXT NOT NULL,
-    month TEXT NOT NULL,
-    searches INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (user_id, month)
-  );
-  CREATE TABLE audit (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT,
-    ip TEXT,
-    action TEXT NOT NULL,
-    target TEXT,
-    meta TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX audit_user ON audit(user_id, created_at);
-  CREATE TABLE stripe_events (
-    id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL
-  );
-  `,
-];
+/** Dates become ISO strings so the rest of the code compares and slices plain strings. */
+const fixRow = (row) => {
+  for (const k in row) if (row[k] instanceof Date) row[k] = row[k].toISOString();
+  return row;
+};
 
-export function openDb(file = path.join(config.dataDir, "app.db")) {
-  if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-  db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
-  const row = db.prepare("SELECT value FROM meta WHERE key = 'schema'").get();
-  let version = row ? Number(row.value) : 0;
-  for (; version < MIGRATIONS.length; version++) {
-    db.exec("BEGIN");
-    try {
-      db.exec(MIGRATIONS[version]);
-      db.prepare("INSERT INTO meta (key, value) VALUES ('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(version + 1));
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
-  }
+function wrap(exec, transaction, script) {
+  const db = {
+    /** Runs a multi-statement SQL script (migrations). */
+    exec: script,
+    async all(text, params = []) {
+      return (await exec(text, params)).rows.map(fixRow);
+    },
+    async one(text, params = []) {
+      return (await db.all(text, params))[0] ?? null;
+    },
+    /** Returns the number of rows affected. */
+    async run(text, params = []) {
+      return (await exec(text, params)).count;
+    },
+    tx: transaction,
+  };
+  return db;
+}
+
+/** Neon (or any Postgres) from a connection string. */
+export async function connectPostgres(rawUrl = config.db.url) {
+  if (!rawUrl) throw new Error("DATABASE_URL is not set. See README → Neon setup.");
+  const { default: postgres } = await import("postgres");
+  // Neon's strings carry sslmode/channel_binding; set TLS ourselves so the driver doesn't
+  // forward unknown parameters to the server.
+  const u = new URL(rawUrl);
+  u.searchParams.delete("sslmode");
+  u.searchParams.delete("channel_binding");
+  const url = u.toString();
+  const local = ["localhost", "127.0.0.1"].includes(u.hostname);
+  const sql = postgres(url, {
+    max: 10,
+    idle_timeout: 30,
+    connect_timeout: 15,
+    prepare: false, // safe with Neon's PgBouncer pooler (transaction mode)
+    ssl: local ? false : "require",
+    onnotice: () => {},
+  });
+  const execWith = (s) => async (text, params) => {
+    const rows = await s.unsafe(text, params);
+    return { rows: [...rows], count: rows.count ?? rows.length };
+  };
+  const scriptWith = (s) => (text) => s.unsafe(text).simple();
+  const nested = () => Promise.reject(new Error("nested tx"));
+  const db = wrap(execWith(sql), (fn) => sql.begin((t) => fn(wrap(execWith(t), nested, scriptWith(t)))), scriptWith(sql));
+  db.close = () => sql.end({ timeout: 5 });
+  return db;
+}
+
+/** PGlite instance (tests, local harness). */
+export function fromPglite(pg) {
+  const execWith = (p) => async (text, params) => {
+    const r = await p.query(text, params);
+    return { rows: r.rows, count: r.affectedRows ?? r.rows.length };
+  };
+  const nested = () => Promise.reject(new Error("nested tx"));
+  const db = wrap(execWith(pg), (fn) => pg.transaction((t) => fn(wrap(execWith(t), nested, (text) => t.exec(text)))), (text) => pg.exec(text));
+  db.close = () => pg.close();
+  db.pg = pg;
   return db;
 }
 
@@ -129,39 +81,21 @@ export const newId = (prefix) => `${prefix}_${crypto.randomBytes(12).toString("b
 export const randomToken = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
 export const sha256 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
 export const month = (d = new Date()) => d.toISOString().slice(0, 7);
+export const json = (v) => (v == null ? null : JSON.stringify(v));
 
-export function tx(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
+export async function audit(db, { userId = null, ip = null, action, target = null, meta = null }) {
+  await db.run("insert into audit (user_id, ip, action, target, meta) values ($1, $2, $3, $4, $5::jsonb)", [userId, ip, action, target, json(meta)]);
 }
 
-export function audit(db, { userId = null, ip = null, action, target = null, meta = null }) {
-  db.prepare("INSERT INTO audit (user_id, ip, action, target, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
-    userId,
-    ip,
-    action,
-    target,
-    meta ? JSON.stringify(meta) : null,
-    now(),
-  );
-}
-
-/** Retention: drop expired sessions/tokens and reports older than RETENTION_DAYS. */
-export function sweep(db, retentionDays = config.retentionDays) {
-  const t = now();
-  db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(t);
-  db.prepare("DELETE FROM tokens WHERE expires_at < ?").run(t);
-  db.prepare("UPDATE consents SET status = 'expired' WHERE status IN ('pending', 'granted') AND expires_at < ?").run(t);
-  const cutoff = new Date(Date.now() - retentionDays * 86400000).toISOString();
-  const r = db.prepare("DELETE FROM searches WHERE created_at < ?").run(cutoff);
-  // Audit entries are kept for one year, then dropped.
-  db.prepare("DELETE FROM audit WHERE created_at < ?").run(new Date(Date.now() - 365 * 86400000).toISOString());
-  return { reportsDeleted: Number(r.changes) };
+/** Retention: expire tokens and consents, drop reports older than RETENTION_DAYS. */
+export async function sweep(db, retentionDays = config.retentionDays) {
+  await db.run("delete from tokens where expires_at < now()");
+  await db.run("update consents set status = 'expired' where status in ('pending', 'granted') and expires_at < now()");
+  const reportsDeleted = await db.run("delete from searches where created_at < now() - make_interval(days => $1::int)", [retentionDays]);
+  // Audit entries are kept for one year.
+  await db.run("delete from audit where created_at < now() - interval '365 days'");
+  await db.run("delete from billing_events where created_at < now() - interval '90 days'");
+  // Profiles whose Neon Auth user no longer exists (deleted in the Neon console, say).
+  const orphans = await db.run('delete from profiles p where not exists (select 1 from neon_auth."user" u where u.id::text = p.id)').catch(() => 0);
+  return { reportsDeleted, orphans };
 }

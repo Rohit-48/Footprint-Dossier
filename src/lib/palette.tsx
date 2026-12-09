@@ -16,7 +16,7 @@ import {
 import type { ComponentType } from "react";
 import { api, type ScopeEntry } from "./api";
 import { navigate } from "./router";
-import { useSession } from "./session";
+import { signOut, useSession } from "./session";
 
 type Item = { id: string; label: string; hint?: string; icon: ComponentType<{ className?: string }>; run: () => void; section: string };
 
@@ -77,7 +77,7 @@ export function CommandPalette() {
               label: "Sign out",
               icon: RiLogoutBoxRLine,
               run: async () => {
-                await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+                await signOut();
                 setUser(null);
                 navigate("/");
               },

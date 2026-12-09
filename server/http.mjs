@@ -1,4 +1,4 @@
-// Small HTTP helpers: JSON bodies, cookies, client IP, security headers, rate limiting.
+// Small HTTP helpers: JSON bodies, client IP, security headers, rate limiting.
 import { config } from "./config.mjs";
 
 export class HttpError extends Error {
@@ -13,13 +13,22 @@ export const fail = (status, message, extra) => {
   throw new HttpError(status, message, extra);
 };
 
+// The browser talks to Neon Auth directly, so its origin must be allowed for fetches.
+const authOrigin = (() => {
+  try {
+    return config.neonAuth.url ? new URL(config.neonAuth.url).origin : "";
+  } catch {
+    return "";
+  }
+})();
+
 const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: https:",
   "font-src 'self' data:",
-  "connect-src 'self'",
+  `connect-src 'self'${authOrigin ? ` ${authOrigin}` : ""}`,
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -74,25 +83,7 @@ export async function readRaw(req, limit = 512 * 1024) {
   return Buffer.concat(chunks);
 }
 
-export function parseCookies(req) {
-  const out = {};
-  for (const part of (req.headers.cookie || "").split(";")) {
-    const i = part.indexOf("=");
-    if (i < 0) continue;
-    const k = part.slice(0, i).trim();
-    if (k) out[k] = decodeURIComponent(part.slice(i + 1).trim());
-  }
-  return out;
-}
 
-export function cookie(name, value, { maxAge, httpOnly = true } = {}) {
-  const secure = config.appUrl.startsWith("https://");
-  const parts = [`${name}=${encodeURIComponent(value)}`, "Path=/", "SameSite=Lax"];
-  if (httpOnly) parts.push("HttpOnly");
-  if (secure) parts.push("Secure");
-  if (maxAge !== undefined) parts.push(`Max-Age=${Math.floor(maxAge)}`);
-  return parts.join("; ");
-}
 
 export function clientIp(req) {
   if (config.trustProxy) {

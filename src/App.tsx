@@ -8,7 +8,7 @@ import { SessionProvider, useSession } from "@/lib/session";
 import { Page } from "@/lib/ui";
 import { CommandPalette } from "@/lib/palette";
 import { Landing } from "@/pages/Landing";
-import { Forgot, ResetPassword, SignIn, SignUp, VerifyEmail } from "@/pages/Auth";
+import { AuthCallback, Forgot, SignIn, SignUp } from "@/pages/Auth";
 import { Console } from "@/pages/Console";
 import { Identities } from "@/pages/Identities";
 import { Consents } from "@/pages/Consents";
@@ -35,8 +35,8 @@ const TITLES: Record<string, string> = {
   "/privacy": "Privacy",
   "/acceptable-use": "Acceptable use",
   "/forgot": "Reset password",
-  "/reset": "Choose a new password",
-  "/verify-email": "Confirm email",
+  "/reset-password": "Choose a new password",
+  "/auth/callback": "Signing in",
 };
 
 function Shell({ children }: { children: ReactNode }) {
@@ -170,9 +170,10 @@ function Routes() {
     case "/forgot":
       return <Forgot />;
     case "/reset-password":
-      return <ResetPassword />;
+      return <Forgot />;
+    case "/auth/callback":
     case "/verify-email":
-      return <VerifyEmail />;
+      return <AuthCallback />;
     case "/console":
       return <Console />;
     case "/identities":

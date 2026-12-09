@@ -68,9 +68,9 @@ export function Privacy() {
         </Section>
         <Section title="Account holders">
           <ul>
-            <li>What: email, name (optional), password hash, verified identifiers, plan and billing references, usage counts, and an activity log (sign-ins, searches, consent actions, with IP address).</li>
+            <li>What: email, name (optional), how you sign in (password, Google or GitHub), verified identifiers, plan and billing references, usage counts, and an activity log (searches, consent actions and account changes, with IP address).</li>
             <li>Why: to provide the Service under our contract with you, prevent abuse, and meet legal obligations.</li>
-            <li>Payments: handled by Stripe; we don't receive or store card numbers.</li>
+            <li>Payments: handled by Polar (polar.sh), which acts as merchant of record and handles tax; we don't receive or store card numbers.</li>
           </ul>
         </Section>
         <Section title="People who are searched">
@@ -78,6 +78,14 @@ export function Privacy() {
             <li>Reports contain only information that was already public, about identifiers the account holder verified as their own or that you consented to.</li>
             <li>If you receive a consent request, we process your email address and your response to record and honour your decision. If you ask us to block future requests, we keep a one-way hash of your email address so we can recognise it without storing it.</li>
             <li>You can withdraw consent at any time from the link in the email. Withdrawing deletes reports made with your consent.</li>
+          </ul>
+        </Section>
+        <Section title="Service providers">
+          <ul>
+            <li>Neon: sign-in (Neon Auth) and database hosting. Passwords are stored by Neon Auth as one-way hashes.</li>
+            <li>Polar: payments and subscriptions.</li>
+            <li>Resend: sending email (confirmations, consent requests, codes).</li>
+            <li>If you choose Google or GitHub sign-in, that provider tells us your email address and name.</li>
           </ul>
         </Section>
         <Section title="Sources we query">
@@ -94,10 +102,10 @@ export function Privacy() {
           <p>You can access and export your data (Account → Export), correct it, delete your account, and withdraw consent. Depending on where you live (e.g. GDPR, UK GDPR, CCPA/CPRA, India's DPDP Act) you may have further rights, including to complain to your data-protection authority. Write to {c?.support}; we answer within 30 days.</p>
         </Section>
         <Section title="Cookies">
-          <p>We use one strictly necessary cookie to keep you signed in. No advertising or analytics cookies.</p>
+          <p>Neon Auth keeps your sign-in session in a secure cookie, which is strictly necessary to keep you signed in. No advertising or analytics cookies or trackers.</p>
         </Section>
         <Section title="Security">
-          <p>Passwords are hashed with scrypt, sessions are random tokens stored only as hashes, all traffic is encrypted in transit, and access to production data is restricted.</p>
+          <p>Passwords are hashed by Neon Auth and never reach our servers' storage. Sign-in tokens last 15 minutes and are checked on every request. Browsers never connect to the database; only our server does. All traffic is encrypted in transit, and access to production data is restricted.</p>
         </Section>
       </Card>
     </Page>

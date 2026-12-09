@@ -16,7 +16,6 @@ export const config = {
   appName: env.APP_NAME || "Footprint Dossier",
   dataDir: path.resolve(ROOT, env.DATA_DIR || "data"),
   trustProxy: env.TRUST_PROXY === "1" || env.TRUST_PROXY === "true",
-  sessionDays: int(env.SESSION_DAYS, 30),
   retentionDays: int(env.RETENTION_DAYS, 90),
   maxConcurrentSearches: int(env.MAX_CONCURRENT_SEARCHES, 3),
   support: env.SUPPORT_EMAIL || "support@example.com",
@@ -28,10 +27,25 @@ export const config = {
     resendKey: env.RESEND_API_KEY || "",
   },
 
-  stripe: {
-    secret: env.STRIPE_SECRET_KEY || "",
-    webhookSecret: env.STRIPE_WEBHOOK_SECRET || "",
-    prices: { pro: env.STRIPE_PRICE_PRO || "", team: env.STRIPE_PRICE_TEAM || "" },
+  // Neon: Postgres for data, Neon Auth for sign-in. See README → Neon setup.
+  db: {
+    // Pooled connection string (host contains "-pooler"). Server only.
+    url: env.DATABASE_URL || "",
+    // Direct connection string, used by `npm run migrate` if set.
+    unpooledUrl: env.DATABASE_URL_UNPOOLED || "",
+  },
+  neonAuth: {
+    // Auth base URL from the Neon console (Auth → Configuration), e.g.
+    // https://ep-xxx.neonauth.us-east-2.aws.neon.tech/neondb/auth. Public: the browser uses it.
+    url: (env.NEON_AUTH_URL || "").replace(/\/$/, ""),
+  },
+
+  // Polar (polar.sh) subscriptions. Polar is the merchant of record and handles tax.
+  polar: {
+    token: env.POLAR_ACCESS_TOKEN || "",
+    webhookSecret: env.POLAR_WEBHOOK_SECRET || "",
+    sandbox: env.POLAR_SANDBOX === "1" || env.POLAR_SANDBOX === "true",
+    products: { pro: env.POLAR_PRODUCT_PRO || "", team: env.POLAR_PRODUCT_TEAM || "" },
   },
 
   sources: {
@@ -51,6 +65,8 @@ export function assertProductionConfig() {
   if (!config.isProd) return;
   const missing = [];
   if (!config.appUrl.startsWith("https://")) missing.push("APP_URL must be https:// in production");
+  if (!config.db.url) missing.push("DATABASE_URL");
+  if (!config.neonAuth.url) missing.push("NEON_AUTH_URL");
   if (!config.mail.resendKey) missing.push("RESEND_API_KEY (emails cannot be delivered without it)");
   if (config.support.endsWith("@example.com")) missing.push("SUPPORT_EMAIL");
   if (config.mail.from.includes("@example.com")) missing.push("MAIL_FROM");
